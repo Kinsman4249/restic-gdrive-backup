@@ -2,6 +2,20 @@
 
 This file is a template for how entries in CHANGELOG.md or the README change history section should be written. It does not contain real entries. Copy the structure below and fill it in for each release.
 
+## [Unreleased]
+
+## [1.1.0] - 2026-12-30
+
+### Added
+
+- Weekly summary emails report recovery points available in the repository, backup and prune job counts, and backup performance including total time, CPU time, disk time, network/other time, CPU consumed, and uploaded data.
+- Backup and prune runs now record timing and job history for the weekly summary, with older jobs reconstructed from the backup log when upgrading an existing install.
+
+### Changed
+
+- Re-running install.sh preserves existing settings and adds the weekly summary settings, script, and timer; when old log jobs are found in the window, it sends an immediate summary.
+- README and privacy policy document the weekly summary email and the data it includes.
+
 ## Section header format
 
 Each release or round of work gets its own heading. Use a short, plain description of the theme of the round, followed by the round number in parentheses. Do not use version numbers alone as the heading, since a heading like "v2.1" on its own does not tell a reader what changed without opening the entry.
