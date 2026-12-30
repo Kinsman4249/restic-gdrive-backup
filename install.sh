@@ -22,9 +22,12 @@
 #      steps if it fails.
 #   7. Installs the backup and staleness-check scripts to /usr/local/bin.
 #   8. Initializes or verifies the encrypted restic repository.
-#   9. Installs and starts systemd timers so everything runs automatically.
-#  10. Offers to send a test alert email through the smtp2go API.
-#  11. Reminds you to back up your encryption key and offers to test a copy.
+#   9. Installs the weekly-summary script and starts the backup,
+#      staleness-check, and weekly-summary systemd timers.
+#  10. If the existing backup log has jobs from before weekly summary
+#      tracking began, sends an immediate summary covering those jobs.
+#  11. Offers to send a test alert email through the smtp2go API.
+#  12. Reminds you to back up your encryption key and offers to test a copy.
 #
 # Extra modes:
 #   sudo bash ./install.sh --test-key    only run the encryption key test
@@ -35,6 +38,8 @@
 # win over the built-in defaults, and custom lines you added to the config
 # by hand are preserved. Upgrading from the old SMTP version keeps all your
 # settings, retires the unused SMTP entries, and requires an smtp2go API key.
+# Re-running on an existing install also adds the weekly summary timer and
+# settings without losing previous answers.
 
 # Shell safety options:
 #   -u           treat the use of an unset variable as an error
@@ -50,7 +55,7 @@ SYSTEMD_DIR="/etc/systemd/system"
 
 # The settings this installer manages: it asks about them and writes them
 # back out to the config file at the end of every run.
-MANAGED_VARS="BACKUP_PATHS RESTIC_REPOSITORY RESTIC_PASSWORD_FILE EXCLUDE_FILE STATE_FILE LOG_FILE KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY STALE_MAX_DAYS ALERT_FROM ALERT_TO SMTP2GO_API_KEY_FILE SMTP2GO_API_URL BOOTLOADER_BACKUP_DIR"
+MANAGED_VARS="BACKUP_PATHS RESTIC_REPOSITORY RESTIC_PASSWORD_FILE EXCLUDE_FILE STATE_FILE LOG_FILE JOB_HISTORY_FILE KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY STALE_MAX_DAYS ALERT_FROM ALERT_TO SMTP2GO_API_KEY_FILE SMTP2GO_API_URL BOOTLOADER_BACKUP_DIR SUMMARY_CALENDAR SUMMARY_WINDOW_DAYS"
 # Settings the old SMTP version of this project used. They are retired:
 # recognized during upgrades, then dropped when the config is rewritten.
 LEGACY_VARS="SMTP2GO_HOST SMTP2GO_PORT SMTP2GO_USER SMTP2GO_PASS_FILE"
@@ -747,6 +752,9 @@ fi
 : "${EXCLUDE_FILE:=/etc/restic/excludes}"
 : "${STATE_FILE:=/var/lib/restic/last_success}"
 : "${LOG_FILE:=/var/log/restic-backup.log}"
+# Pipe-separated record of completed backup and prune jobs, read by the
+# weekly summary script.
+: "${JOB_HISTORY_FILE:=/var/lib/restic/job_history.log}"
 # Folder the backup script refreshes before every run with bootloader
 # and disk layout dumps plus restore notes. It is always included in
 # the backup, even when BACKUP_PATHS does not cover it.
@@ -767,6 +775,11 @@ fi
 : "${KEEP_MONTHLY:=6}"
 # Staleness watchdog: alert if no successful backup in this many days.
 : "${STALE_MAX_DAYS:=3}"
+# Weekly summary email: schedule in systemd OnCalendar syntax, and how
+# many days of jobs each summary covers. The summary reuses ALERT_FROM
+# and ALERT_TO.
+: "${SUMMARY_CALENDAR:=Mon *-*-* 08:00:00}"
+: "${SUMMARY_WINDOW_DAYS:=7}"
 : "${BACKUP_PATHS:=/}"
 
 echo
@@ -780,6 +793,7 @@ echo
 echo "=== State & logging ==="
 ask STATE_FILE "Last-success state file path"
 ask LOG_FILE "Log file path"
+ask JOB_HISTORY_FILE "Job history file path"
 
 echo
 echo "=== Retention (prune policy) ==="
@@ -796,6 +810,14 @@ echo "=== Email alerting (smtp2go HTTP API) ==="
 ask ALERT_FROM "Source (from) email address for alerts (must be a verified smtp2go sender)"
 ask ALERT_TO "Destination (to) email address for alerts"
 ask SMTP2GO_API_KEY_FILE "Path to store the smtp2go API key"
+
+echo
+echo "=== Weekly summary email ==="
+# The weekly summary goes to the same addresses as alerts. Its schedule
+# is written into a systemd timer; the window is how many days of jobs
+# each email covers.
+ask SUMMARY_CALENDAR "Weekly summary schedule (systemd OnCalendar, e.g. Mon *-*-* 08:00:00)"
+ask SUMMARY_WINDOW_DAYS "Days covered by each weekly summary"
 
 # --- Secrets: only prompt to change if empty/missing, never echo ---
 
@@ -860,6 +882,7 @@ RESTIC_PASSWORD_FILE="$RESTIC_PASSWORD_FILE"
 EXCLUDE_FILE="$EXCLUDE_FILE"
 STATE_FILE="$STATE_FILE"
 LOG_FILE="$LOG_FILE"
+JOB_HISTORY_FILE="$JOB_HISTORY_FILE"
 KEEP_DAILY="$KEEP_DAILY"
 KEEP_WEEKLY="$KEEP_WEEKLY"
 KEEP_MONTHLY="$KEEP_MONTHLY"
@@ -869,6 +892,8 @@ ALERT_TO="$ALERT_TO"
 SMTP2GO_API_KEY_FILE="$SMTP2GO_API_KEY_FILE"
 SMTP2GO_API_URL="$SMTP2GO_API_URL"
 BOOTLOADER_BACKUP_DIR="$BOOTLOADER_BACKUP_DIR"
+SUMMARY_CALENDAR="$SUMMARY_CALENDAR"
+SUMMARY_WINDOW_DAYS="$SUMMARY_WINDOW_DAYS"
 EOF
 
 # Carry over any custom lines from the previous config, so a re-run of
@@ -973,6 +998,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 install -m 755 "$SCRIPT_DIR/restic-backup.sh" "$BIN_DIR/restic-backup.sh"
 install -m 755 "$SCRIPT_DIR/restic-check-stale.sh" "$BIN_DIR/restic-check-stale.sh"
+install -m 755 "$SCRIPT_DIR/restic-weekly-summary.sh" "$BIN_DIR/restic-weekly-summary.sh"
 echo "Scripts installed to $BIN_DIR"
 
 # --- Check 2: the encrypted restic repository ---
@@ -1066,14 +1092,50 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
-# Tell systemd to re-read its unit files, then enable and start both
+# Weekly-summary service: runs the summary script once per timer fire.
+cat > "$SYSTEMD_DIR/restic-weekly-summary.service" <<EOF
+[Unit]
+Description=Weekly restic backup summary email
+
+[Service]
+Type=oneshot
+ExecStart=$BIN_DIR/restic-weekly-summary.sh
+EOF
+
+# Weekly-summary timer: schedule comes from SUMMARY_CALENDAR in
+# backup.conf (default Monday 08:00 local time). Persistent=true runs a
+# missed summary at the next boot if the machine was off.
+cat > "$SYSTEMD_DIR/restic-weekly-summary.timer" <<EOF
+[Unit]
+Description=Weekly restic backup summary
+
+[Timer]
+OnCalendar=$SUMMARY_CALENDAR
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# Tell systemd to re-read its unit files, then enable and start all three
 # timers so they survive reboots and begin counting down immediately.
 systemctl daemon-reload
-systemctl enable --now restic-backup.timer restic-check-stale.timer
+systemctl enable --now restic-backup.timer restic-check-stale.timer restic-weekly-summary.timer
 
 echo
 echo "Timers active:"
-systemctl list-timers restic-backup.timer restic-check-stale.timer --no-pager
+systemctl list-timers restic-backup.timer restic-check-stale.timer restic-weekly-summary.timer --no-pager
+
+# --- Immediate summary for jobs found in the old backup log ---
+# Jobs logged before the job history file existed are reconstructed from
+# LOG_FILE. When there are any in the summary window, send the report now
+# instead of waiting for the next timer fire, so the backfill is visible
+# immediately after re-running the installer.
+echo
+echo "Checking existing backup log for jobs to include in the weekly summary..."
+if ! "$BIN_DIR/restic-weekly-summary.sh" --if-backfill; then
+    echo "WARNING: immediate weekly summary from the existing log did not complete."
+fi
 
 # --- Check 3: smtp2go alert delivery (optional but recommended) ---
 # Sends a real email through the exact same API call the alert scripts

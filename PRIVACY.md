@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Effective date: 2026-07-08
+Effective date: 2026-12-30
 
 This policy covers restic-gdrive-backup, a self-hosted backup application. You install and run it on your own server. Every installation is operated by the person who installed it. The developer runs no servers for this application and receives no data from it.
 
@@ -9,7 +9,7 @@ This policy covers restic-gdrive-backup, a self-hosted backup application. You i
 - Your files are encrypted on your own machine before anything is uploaded
 - Backups are stored in your own Google Drive, readable only with your encryption key
 - The application sends no data to the developer: no telemetry, no analytics, no tracking
-- Alert emails go only to the address you configure, through a provider you configure
+- Alert and weekly summary emails go only to the address you configure, through a provider you configure
 
 ## Data the application handles
 
@@ -17,7 +17,7 @@ This policy covers restic-gdrive-backup, a self-hosted backup application. You i
 
 **Google account access.** The application connects to Google Drive through rclone using OAuth authorization that you grant. The resulting access token is stored on your server in a root-only file and is used solely to read and write the backup folder in your own Google Drive. No other Google data is accessed.
 
-**Alert emails.** When a backup fails or goes stale, the application sends an email through the smtp2go API using the source and destination addresses you configure. Alert messages can contain your server's hostname, file paths, and error output.
+**Alert and summary emails.** When a backup fails or goes stale, the application sends an alert email through the smtp2go API using the source and destination addresses you configure. Alert messages can contain your server's hostname, file paths, and error output. The weekly summary contains job counts, snapshot count and dates, backup and prune timings, and uploaded data sizes for the configured window. It is sent to the same addresses.
 
 ## Data the application does not collect
 
@@ -32,7 +32,7 @@ This application's use of information received from Google APIs adheres to the [
 The application interacts with services under their own privacy policies:
 
 - Google Drive stores your encrypted backup data ([Google privacy policy](https://policies.google.com/privacy))
-- smtp2go delivers alert emails ([smtp2go privacy policy](https://www.smtp2go.com/privacy/))
+- smtp2go delivers alert and weekly summary emails ([smtp2go privacy policy](https://www.smtp2go.com/privacy/))
 
 Your own server and hosting provider are your choice and are outside the scope of this policy.
 

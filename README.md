@@ -1,6 +1,6 @@
 # restic-gdrive-backup
 
-Automated daily backups to Google Drive using [restic](https://restic.net/) and [rclone](https://rclone.org/), with email alerts sent through the [smtp2go](https://www.smtp2go.com/) HTTP API when something goes wrong.
+Automated daily backups to Google Drive using [restic](https://restic.net/) and [rclone](https://rclone.org/), with failure alerts and a weekly summary email sent through the [smtp2go](https://www.smtp2go.com/) HTTP API.
 
 Backups are encrypted on your machine before anything is uploaded. Google only ever stores scrambled data it cannot read.
 
@@ -10,19 +10,21 @@ Backups are encrypted on your machine before anything is uploaded. Google only e
 - Backs up your chosen paths to a restic repository on Google Drive every day
 - Prunes old snapshots automatically using a keep-daily / keep-weekly / keep-monthly policy
 - Emails you when a backup or prune fails
+- Emails a weekly summary with recovery points available (snapshot count, newest and oldest snapshot), backup and prune job counts, and backup performance: total time, CPU time, disk time, network/other time, CPU consumed, and data uploaded
 - Runs a twice-daily watchdog that emails you if no backup has succeeded in N days (the failure mode you would otherwise never notice)
 - Captures the bootloader and disk layout before every backup (partition table, MBR boot code, filesystem UUIDs, GRUB config, boot mode), together with written restore notes that travel inside the backup
 - Checks the Google Drive connection, the repository, and alert delivery during install, with plain troubleshooting steps when something fails
 
 ## How it works
 
-Three small bash scripts, wired together by systemd timers:
+Four small bash scripts, wired together by systemd timers:
 
 | Script | Purpose | Schedule |
 | ------ | ------- | -------- |
 | `install.sh` | Interactive setup: asks questions, verifies connections, installs everything | Run manually |
-| `restic-backup.sh` | Runs the backup and prune, alerts on failure, records success time | Daily (systemd timer) |
+| `restic-backup.sh` | Runs the backup and prune, alerts on failure, records success time and job timing history | Daily (systemd timer) |
 | `restic-check-stale.sh` | Alerts if the last successful backup is older than the limit | 09:00 and 21:00 daily |
+| `restic-weekly-summary.sh` | Emails the weekly summary and reconstructs older job counts from the log | Monday 08:00 local time by default (configurable) |
 
 All configuration lives in `/etc/restic/backup.conf`. Secrets (the encryption key and the smtp2go API key) live in separate root-only files with `600` permissions.
 
@@ -86,16 +88,18 @@ The installer asks for:
 2. Retention policy (how many daily, weekly, monthly snapshots to keep)
 3. The source (from) and destination (to) email addresses for alerts
 4. The encryption key for your backups and the smtp2go API key (hidden input, stored in root-only files)
+5. Weekly summary schedule (systemd OnCalendar, default Monday 08:00 local time) and window (default 7 days); the summary reuses the alert addresses
 
 It then verifies the whole chain before finishing:
 
 - The rclone remote exists and can reach Google Drive, with interactive fixes when it does not: listing the remotes root can see, copying your user's rclone config to root, running `rclone config` on the spot, or refreshing the Google authorization
 - The restic repository can be created, or unlocked with your key if it already exists
 - smtp2go accepts a real test alert email (optional, recommended)
+- The weekly summary timer is installed and enabled; if the backup log already has jobs in the summary window, an immediate summary is sent covering those backfilled job counts
 
 Every failed check prints plain troubleshooting steps. The installer ends with a reminder to back up your encryption key and an offer to test your saved copy on the spot.
 
-Re-run `sudo bash ./install.sh` at any time to change settings. Your previous answers are offered as the defaults, and any custom lines you added to the config by hand are preserved.
+Re-run `sudo bash ./install.sh` at any time to change settings. Your previous answers are offered as the defaults, and any custom lines you added to the config by hand are preserved. Re-running on an existing install also adds the weekly summary settings, script, and timer. If the backup log already contains jobs in the summary window, the installer sends an immediate summary with counts reconstructed from the log; timing is only available for jobs recorded after the upgrade.
 
 ## Upgrading from the SMTP version
 
@@ -106,6 +110,18 @@ If your `/etc/restic/backup.conf` was created by the old version that sent alert
 - The retired SMTP host, port, username, and password entries are dropped from the rewritten config
 - An smtp2go API key is required; the installer will not accept an empty one
 - The old SMTP password file is no longer used, and the installer offers to delete it securely
+
+## Upgrading an existing install to add weekly summaries
+
+Re-run the installer on any existing install:
+
+```bash
+sudo bash ./install.sh
+```
+
+Your previous settings come back as defaults, custom config lines are preserved, and the installer adds the weekly summary settings, script, and timer. Existing backups are not touched.
+
+The first summary after upgrading covers jobs that ran before the job history file existed by reconstructing counts from `LOG_FILE`. When the installer finds such jobs in the summary window, it sends that summary immediately instead of waiting for the Monday timer. Backfilled jobs have no timing breakdown; timing data starts with the next backup run, which writes to `JOB_HISTORY_FILE`. The summary goes to `ALERT_TO` from `ALERT_FROM` and uses the smtp2go API key already configured.
 
 ## Configuration reference
 
@@ -123,11 +139,14 @@ Everything is stored in `/etc/restic/backup.conf`:
 | `KEEP_WEEKLY` | Weekly snapshots to keep | `4` |
 | `KEEP_MONTHLY` | Monthly snapshots to keep | `6` |
 | `STALE_MAX_DAYS` | Alert if no success in this many days | `3` |
-| `ALERT_FROM` | Source (from) address for alert emails | `backup-alerts@<hostname>` |
-| `ALERT_TO` | Destination (to) address for alert emails | `root@<hostname>` |
+| `ALERT_FROM` | Source (from) address for alert and weekly summary emails | `backup-alerts@<hostname>` |
+| `ALERT_TO` | Destination (to) address for alert and weekly summary emails | `root@<hostname>` |
 | `SMTP2GO_API_KEY_FILE` | Root-only file holding the smtp2go API key | `/etc/restic/smtp2go_api_key` |
 | `SMTP2GO_API_URL` | smtp2go send endpoint | `https://api.smtp2go.com/v3/email/send` |
 | `BOOTLOADER_BACKUP_DIR` | Folder refreshed before each backup with bootloader dumps and restore notes | `/var/lib/restic/bootloader` |
+| `JOB_HISTORY_FILE` | Pipe-separated record of completed backup and prune jobs used by the weekly summary | `/var/lib/restic/job_history.log` |
+| `SUMMARY_CALENDAR` | systemd OnCalendar schedule for the weekly summary email | `Mon *-*-* 08:00:00` |
+| `SUMMARY_WINDOW_DAYS` | Days of jobs covered by each weekly summary | `7` |
 
 The file is safe to hand-edit. Changes take effect on the next timer run.
 
@@ -142,6 +161,26 @@ You will get an email when:
 - The watchdog finds no successful backup within `STALE_MAX_DAYS` days
 
 Note: smtp2go only delivers mail from senders you have verified. Verify your from-address (or its whole domain) in the smtp2go dashboard before relying on alerts. The installer's test email catches this early.
+
+## Weekly summary email
+
+A weekly summary is sent to `ALERT_TO` from `ALERT_FROM` through the same smtp2go endpoint. The timer runs according to `SUMMARY_CALENDAR` (default Monday 08:00 local time) and covers the last `SUMMARY_WINDOW_DAYS` days (default 7). Run it by hand at any time:
+
+```bash
+sudo /usr/local/bin/restic-weekly-summary.sh --dry-run
+sudo /usr/local/bin/restic-weekly-summary.sh
+```
+
+`--dry-run` prints the subject and body without sending. The summary reports:
+
+- Recovery points: total snapshots in the repository, newest and oldest snapshot dates and short IDs
+- Jobs: backup and prune runs, split into succeeded, failed, and incomplete; runs before the job history file existed are counted from `LOG_FILE` and marked as backfilled
+- Backup performance: total wall time, sampled CPU running time, sampled disk I/O wait, sampled network/other sleep time, CPU consumed (user+sys), and data uploaded, with totals and averages
+- Prune performance: total and average wall time for successful prune runs
+
+restic itself reports only total duration and bytes, so the disk, CPU-running, and network/other times are estimates from sampling restic's process state once per second (running = CPU, uninterruptible I/O wait = disk, sleeping = network/other). CPU consumed comes from bash's `time` builtin and can exceed wall time when restic uses parallel workers. The sampled breakdown may not add up exactly to total wall time, and very short jobs get only one state sample, so their split is less precise. If the repository cannot be read for the snapshot count, the summary still sends with the error noted.
+
+Each backup and prune run appends one line to `JOB_HISTORY_FILE`. A job that is killed before it records a result is not counted as a completed job. Old log markers are only used before the earliest history record, so the same job is never counted twice. The installer sends an immediate summary when it finds old log jobs during an upgrade.
 
 ## Monitoring a backup
 
@@ -164,6 +203,10 @@ sudo watch -n 60 rclone size gdrive:backups/<hostname>
 # Inspect the repository between runs
 sudo restic -r rclone:gdrive:backups/<hostname> --password-file /etc/restic/passphrase snapshots
 sudo restic -r rclone:gdrive:backups/<hostname> --password-file /etc/restic/passphrase stats
+
+# Weekly summary timer and job history
+systemctl list-timers restic-backup.timer restic-check-stale.timer restic-weekly-summary.timer --no-pager
+sudo tail -n 20 /var/lib/restic/job_history.log
 ```
 
 Two things to know:
@@ -188,10 +231,11 @@ Run through these once the first backup completes, and again after any change to
 3. **You can actually restore:** `sudo bash ./install.sh --restore`, choose a staging folder, restore `/etc`, then list the folder and read a file or two.
 4. **The restore notes are inside the snapshot:** `sudo restic -r rclone:gdrive:backups/<hostname> --password-file /etc/restic/passphrase dump latest /var/lib/restic/bootloader/RESTORE-NOTES.txt | head`
 5. **Repository integrity:** same command form with `check` instead of `dump ...`; add `--read-data-subset=5%` to also download and verify a sample of the stored data.
-6. **Timers are armed:** `systemctl list-timers restic-backup.timer restic-check-stale.timer --no-pager` shows next-fire times for both.
+6. **Timers are armed:** `systemctl list-timers restic-backup.timer restic-check-stale.timer restic-weekly-summary.timer --no-pager` shows next-fire times for all three.
 7. **Bootloader capture worked:** `sudo ls /var/lib/restic/bootloader/` shows `partition-table.sfdisk` and `first-1MiB.bin`, and no `WARNINGS.txt`.
 8. **Incrementals are cheap:** run `sudo /usr/local/bin/restic-backup.sh` a second time; it should finish quickly with mostly unmodified files.
 9. **Own OAuth client? Confirm production status.** In Google Cloud Console the consent screen must show "In production", not "Testing": testing tokens expire every 7 days and silently break unattended backups.
+10. **Weekly summary works:** run `sudo /usr/local/bin/restic-weekly-summary.sh --dry-run` and check the snapshot count, job counts, and timings; then run it without `--dry-run` to send a copy now. After one backup has run with the new script, `/var/lib/restic/job_history.log` should contain backup and prune lines.
 
 If the system has a swapfile, add its path to `/etc/restic/excludes`; it is gigabytes of churn with no restore value.
 
@@ -234,12 +278,14 @@ Right after install, step 3 shows only `config` and `keys/`, `restic snapshots` 
 
 To verify a change or a fresh install:
 
-1. Syntax-check the scripts: `bash -n install.sh restic-backup.sh restic-check-stale.sh`
+1. Syntax-check the scripts: `bash -n install.sh restic-backup.sh restic-check-stale.sh restic-weekly-summary.sh`
 2. Lint them if you have [shellcheck](https://www.shellcheck.net/): `shellcheck *.sh`
 3. Run a manual backup and watch the output: `sudo /usr/local/bin/restic-backup.sh`
 4. Confirm a snapshot exists: `sudo restic -r <your-repository> snapshots` (or source the config first)
 5. Test alert delivery end to end: temporarily set `STALE_MAX_DAYS="0"` in `/etc/restic/backup.conf`, run `sudo /usr/local/bin/restic-check-stale.sh`, confirm the email arrives, then set the value back
 6. Verify your saved copy of the encryption key: `sudo bash ./install.sh --test-key`
+7. Test the weekly summary without sending: `sudo /usr/local/bin/restic-weekly-summary.sh --dry-run`, then send one now with `sudo /usr/local/bin/restic-weekly-summary.sh`
+8. After a backup run, check `/var/lib/restic/job_history.log` has new backup and prune lines, then dry-run the summary and confirm the timing breakdown includes them
 
 ## Restoring
 
@@ -265,10 +311,10 @@ sudo restic -r rclone:gdrive:backups/<hostname> --password-file /etc/restic/pass
 ## Uninstalling
 
 ```bash
-sudo systemctl disable --now restic-backup.timer restic-check-stale.timer
-sudo rm /etc/systemd/system/restic-backup.{service,timer} /etc/systemd/system/restic-check-stale.{service,timer}
+sudo systemctl disable --now restic-backup.timer restic-check-stale.timer restic-weekly-summary.timer
+sudo rm /etc/systemd/system/restic-backup.{service,timer} /etc/systemd/system/restic-check-stale.{service,timer} /etc/systemd/system/restic-weekly-summary.{service,timer}
 sudo systemctl daemon-reload
-sudo rm /usr/local/bin/restic-backup.sh /usr/local/bin/restic-check-stale.sh
+sudo rm /usr/local/bin/restic-backup.sh /usr/local/bin/restic-check-stale.sh /usr/local/bin/restic-weekly-summary.sh
 sudo rm -r /etc/restic /var/lib/restic   # removes config and secrets; snapshots on Google Drive are untouched
 ```
 

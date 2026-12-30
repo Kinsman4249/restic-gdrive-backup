@@ -30,6 +30,10 @@ source "$CONFIG_FILE"
 # back to the default (the := pattern assigns only when unset or empty).
 : "${BOOTLOADER_BACKUP_DIR:=/var/lib/restic/bootloader}"
 
+# Pipe-separated record of completed backup and prune jobs. The weekly
+# summary script reads this file; older configs may not define it yet.
+: "${JOB_HISTORY_FILE:=/var/lib/restic/job_history.log}"
+
 # restic reads these two variables from the environment to know which
 # repository to talk to and where the encryption passphrase lives.
 # "export" makes them visible to the restic child processes we launch.
@@ -38,6 +42,13 @@ export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
 # Make sure the directory that holds the state file exists.
 # $(dirname ...) strips the filename and leaves just the directory part.
 mkdir -p "$(dirname "$STATE_FILE")"
+# The job history lives in its own directory in case it was moved.
+mkdir -p "$(dirname "$JOB_HISTORY_FILE")"
+# Create the history file root-only when it does not exist yet.
+if [[ ! -e "$JOB_HISTORY_FILE" ]]; then
+    : > "$JOB_HISTORY_FILE"
+    chmod 600 "$JOB_HISTORY_FILE" 2>/dev/null || true
+fi
 
 json_escape() {
     # Turn an arbitrary string into a safe JSON string value.
@@ -51,6 +62,213 @@ json_escape() {
     s="${s//$'\r'/\\r}"  # carriage return becomes \r
     s="${s//$'\t'/\\t}"  # tab becomes \t
     printf '%s' "$s"
+}
+
+now_ns() {
+    # Current time in nanoseconds since 1970. GNU date supports %N, which
+    # every target Linux system has. Used only for wall-clock timing.
+    date +%s%N
+}
+
+seconds_to_ms() {
+    # Turn a decimal seconds value (for example 12.345) into whole
+    # milliseconds. awk handles the decimal part; bash arithmetic cannot.
+    awk -v s="${1:-0}" 'BEGIN { printf "%d", s * 1000 + 0.5 }'
+}
+
+sample_restic_state() {
+    # Decide what the restic process is doing right now:
+    #   cpu  - at least one thread is running on a CPU
+    #   disk - at least one thread is blocked on disk I/O (D state)
+    #   net  - all threads are sleeping (waiting for network, rclone, etc.)
+    # Restic uses several threads, so every thread under /proc is checked.
+    local pid="$1" f line st saw_r=0 saw_d=0 saw_live=0
+    for f in /proc/"$pid"/task/*/stat; do
+        [[ -r "$f" ]] || continue
+        IFS= read -r line < "$f" || continue
+        # The process name in parentheses can contain spaces, so drop
+        # everything through the last ") " before reading the state field.
+        st="${line##*) }"
+        st="${st%% *}"
+        case "$st" in
+            Z) continue ;;
+            R) saw_r=1; saw_live=1 ;;
+            D) saw_d=1; saw_live=1 ;;
+            *) saw_live=1 ;;
+        esac
+    done
+    if (( ! saw_live )); then
+        return 1
+    fi
+    if (( saw_r )); then
+        echo "cpu"
+    elif (( saw_d )); then
+        echo "disk"
+    else
+        echo "net"
+    fi
+}
+
+start_state_monitor() {
+    # Start a background sampler for a restic process. Every second it
+    # checks the process state and adds the elapsed milliseconds to CPU,
+    # disk, or network/other time. Writes "cpu|disk|net" milliseconds to
+    # OUT_FILE when stopped. Prints the sampler's PID so the caller can
+    # stop it.
+    local pid="$1" out="$2"
+    (
+        cpu_ms=0 disk_ms=0 net_ms=0
+        state="" t0=""
+        write_totals() {
+            printf '%s|%s|%s\n' "$cpu_ms" "$disk_ms" "$net_ms" > "$out"
+        }
+        # On stop, attribute the partial interval since the last sample
+        # before writing totals. t0 is cleared after each completed
+        # interval so the same time is never counted twice.
+        trap '
+            if [[ -n "$t0" ]]; then
+                dt=$(( $(date +%s%3N) - t0 ))
+                case "$state" in
+                    cpu) cpu_ms=$(( cpu_ms + dt )) ;;
+                    disk) disk_ms=$(( disk_ms + dt )) ;;
+                    *) net_ms=$(( net_ms + dt )) ;;
+                esac
+                t0=""
+            fi
+            write_totals
+            exit 0
+        ' TERM INT
+        while kill -0 "$pid" 2>/dev/null; do
+            state="$(sample_restic_state "$pid")" || break
+            t0=$(date +%s%3N)
+            # Run sleep in the background and wait for it, so a stop
+            # signal interrupts the wait immediately instead of after
+            # the whole second has passed.
+            sleep 1 &
+            sleep_pid=$!
+            wait "$sleep_pid" 2>/dev/null
+            t1=$(date +%s%3N)
+            dt=$((t1 - t0))
+            case "$state" in
+                cpu) cpu_ms=$((cpu_ms + dt)) ;;
+                disk) disk_ms=$((disk_ms + dt)) ;;
+                *) net_ms=$((net_ms + dt)) ;;
+            esac
+            t0=""
+        done
+        write_totals
+    ) >/dev/null 2>&1 </dev/null &
+    echo "$!"
+}
+
+run_timed_restic() {
+    # Run one restic command and record timing facts into JOB_* globals:
+    #   JOB_RC                 restic exit code
+    #   JOB_START_EPOCH/ISO    when the command started
+    #   JOB_WALL_MS            total wall-clock time
+    #   JOB_CPU_USER_MS/SYS_MS CPU time reported by bash's time builtin
+    #   JOB_CPU_RUN_MS         sampled wall time with a thread running
+    #   JOB_DISK_MS            sampled wall time blocked on disk I/O
+    #   JOB_NET_MS             sampled wall time sleeping (network/other)
+    # Usage: run_timed_restic OUTPUT_FILE COMMAND [ARGS...]
+    local out_file="$1"
+    shift
+    local time_file mon_file mon_pid restic_pid start_ns end_ns
+    local time_line user_s sys_s mon_line cpu_ms disk_ms net_ms
+    time_file=$(mktemp)
+    mon_file=$(mktemp)
+
+    JOB_START_EPOCH=$(date +%s)
+    JOB_START_ISO=$(date -Is)
+    start_ns=$(now_ns)
+
+    # Run restic in the background so the sampler can watch its PID.
+    "$@" > "$out_file" 2>&1 &
+    restic_pid=$!
+    mon_pid=$(start_state_monitor "$restic_pid" "$mon_file")
+
+    # time on wait reports the CPU time of the waited process, including
+    # children it waited for (rclone). Redirect only the timing line.
+    TIMEFORMAT='%3U %3S'
+    { time wait "$restic_pid"; } 2> "$time_file"
+    JOB_RC=$?
+
+    end_ns=$(now_ns)
+    JOB_WALL_MS=$(( (end_ns - start_ns) / 1000000 ))
+
+    # Stop the sampler; its TERM trap writes the partial totals.
+    kill "$mon_pid" 2>/dev/null
+    wait "$mon_pid" 2>/dev/null
+
+    time_line=$(cat "$time_file" 2>/dev/null)
+    user_s=$(awk '{print $1}' <<< "$time_line")
+    sys_s=$(awk '{print $2}' <<< "$time_line")
+    JOB_CPU_USER_MS=$(seconds_to_ms "$user_s")
+    JOB_CPU_SYS_MS=$(seconds_to_ms "$sys_s")
+
+    mon_line=$(cat "$mon_file" 2>/dev/null)
+    IFS='|' read -r cpu_ms disk_ms net_ms <<< "$mon_line"
+    JOB_CPU_RUN_MS=${cpu_ms:-0}
+    JOB_DISK_MS=${disk_ms:-0}
+    JOB_NET_MS=${net_ms:-0}
+
+    rm -f "$time_file" "$mon_file"
+}
+
+parse_snapshot_id() {
+    # restic prints a line like "snapshot 8548211b saved". Return the ID.
+    awk '/snapshot [0-9a-f]+ saved/ {
+        for (i = 1; i <= NF; i++) {
+            if ($i == "snapshot") { print $(i + 1); exit }
+        }
+    }' <<< "${1:-}"
+}
+
+parse_added_bytes() {
+    # Parse the human summary line "Added to the repository: 57.274 MiB
+    # (7.093 MiB stored)" into whole bytes. Empty when the line is absent.
+    awk '
+        /Added to the repository:/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "Added" && $(i + 1) == "to") {
+                    num = $(i + 4)
+                    unit = $(i + 5)
+                    break
+                }
+            }
+            if (num == "") exit
+            factor = 1
+            if (unit == "KiB") factor = 1024
+            else if (unit == "MiB") factor = 1048576
+            else if (unit == "GiB") factor = 1073741824
+            else if (unit == "TiB") factor = 1099511627776
+            printf "%d", num * factor + 0.5
+            exit
+        }
+    ' <<< "${1:-}"
+}
+
+record_job() {
+    # Append one pipe-separated record for the weekly summary. Fields:
+    # epoch|iso|job|status|wall_ms|cpu_user_ms|cpu_sys_ms|cpu_run_ms|
+    # disk_ms|net_ms|snapshot_id|data_bytes
+    local job="$1" status="$2" snapshot_id="${3:-}" data_bytes="${4:-}"
+    local line
+    line=$(printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+        "$JOB_START_EPOCH" "$JOB_START_ISO" "$job" "$status" \
+        "$JOB_WALL_MS" "$JOB_CPU_USER_MS" "$JOB_CPU_SYS_MS" \
+        "$JOB_CPU_RUN_MS" "$JOB_DISK_MS" "$JOB_NET_MS" \
+        "$snapshot_id" "$data_bytes")
+    if ! printf '%s\n' "$line" >> "$JOB_HISTORY_FILE"; then
+        log "WARNING: could not write job history to $JOB_HISTORY_FILE"
+    fi
+}
+
+log_job_metrics() {
+    # Put the raw timings in the log so a manual run can be inspected.
+    # Usage: log_job_metrics "Backup" (label for the message)
+    local label="$1"
+    log "$label metrics: wall=${JOB_WALL_MS}ms cpu_user=${JOB_CPU_USER_MS}ms cpu_sys=${JOB_CPU_SYS_MS}ms cpu_run=${JOB_CPU_RUN_MS}ms disk=${JOB_DISK_MS}ms network=${JOB_NET_MS}ms"
 }
 
 notify() {
@@ -379,28 +597,46 @@ log "Starting backup of: $BACKUP_PATHS"
 # cover it.
 # The command's combined output (stdout and stderr, merged by 2>&1) is
 # captured into BACKUP_OUT so we can log it and email it on failure.
+# The run is timed and sampled so the weekly summary can report total,
+# CPU, disk, and network/other time for each backup job.
+backup_out_file=$(mktemp)
 # shellcheck disable=SC2086
-if ! BACKUP_OUT=$(restic backup $BACKUP_PATHS "$BOOTLOADER_BACKUP_DIR" --exclude-file="$EXCLUDE_FILE" 2>&1); then
+run_timed_restic "$backup_out_file" restic backup $BACKUP_PATHS "$BOOTLOADER_BACKUP_DIR" --exclude-file="$EXCLUDE_FILE"
+BACKUP_OUT=$(cat "$backup_out_file" 2>/dev/null)
+rm -f "$backup_out_file"
+if (( JOB_RC != 0 )); then
     log "BACKUP FAILED"
     echo "$BACKUP_OUT" >> "$LOG_FILE"
+    log_job_metrics "Backup"
+    record_job backup failed
     notify "[FAIL] restic backup on $(hostname)" "$BACKUP_OUT"
     exit 1
 fi
 log "Backup OK"
 echo "$BACKUP_OUT" >> "$LOG_FILE"
+log_job_metrics "Backup"
+record_job backup ok "$(parse_snapshot_id "$BACKUP_OUT")" "$(parse_added_bytes "$BACKUP_OUT")"
 
 # --- Prune (repack and drop chunks no snapshot references anymore) ---
 # "restic forget" removes old snapshots according to the retention policy,
 # and --prune then deletes the underlying data that is no longer needed.
 log "Starting prune"
-if ! PRUNE_OUT=$(restic forget --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" \
-        --keep-monthly "$KEEP_MONTHLY" --prune 2>&1); then
+prune_out_file=$(mktemp)
+run_timed_restic "$prune_out_file" restic forget --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" \
+        --keep-monthly "$KEEP_MONTHLY" --prune
+PRUNE_OUT=$(cat "$prune_out_file" 2>/dev/null)
+rm -f "$prune_out_file"
+if (( JOB_RC != 0 )); then
     log "PRUNE FAILED"
     echo "$PRUNE_OUT" >> "$LOG_FILE"
+    log_job_metrics "Prune"
+    record_job prune failed
     notify "[FAIL] restic prune on $(hostname)" "$PRUNE_OUT"
     exit 1
 fi
 log "Prune OK"
+log_job_metrics "Prune"
+record_job prune ok
 
 # --- Record success timestamp for the staleness check ---
 # restic-check-stale.sh compares this timestamp against the current time
